@@ -24,7 +24,8 @@ add_executable(shafranov_tests
   test_worker.cpp
   test_dynamics.cpp
   test_control.cpp
-  test_discharge.cpp)
+  test_discharge.cpp
+  test_quench.cpp)
 target_link_libraries(shafranov_tests PRIVATE shafranov_core shafranov_warnings doctest::doctest)
 target_compile_definitions(shafranov_tests PRIVATE
   SHAFRANOV_DATA_DIR="${PROJECT_SOURCE_DIR}/data"
