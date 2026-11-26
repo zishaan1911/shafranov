@@ -6,6 +6,7 @@
 
 #include <chrono>
 #include <cmath>
+#include <cstddef>
 #include <memory>
 #include <stdexcept>
 #include <thread>
@@ -104,6 +105,45 @@ TEST_CASE("reset returns a finished discharge to the start") {
     CHECK(v->status == DischargeStatus::Paused);
     CHECK(v->t == 0.0);
     CHECK(v->history.empty());
+}
+
+TEST_CASE("a vertical displacement event ends in a current quench, and reset undoes it") {
+    Request r;
+    r.kappa = 1.45; // the demo flat-top: the solver follows its VDE ~4 cm before losing it
+    Discharge d(tcv_grid(), tcv_model(), {{0.0, r}, {0.01, r}}, 0.05);
+    d.set_vertical_control(false);
+    d.kick();
+    d.run();
+    const auto v = wait_for(d, DischargeStatus::Lost, DischargeStatus::Lost, 300, 20);
+    REQUIRE(v->status == DischargeStatus::Lost);
+    CHECK_FALSE(v->message.empty());
+    REQUIRE_FALSE(v->history.empty());
+    CHECK(std::abs(v->history.back().Ip) < 1e-6);
+
+    std::size_t first = 0;
+    while (first < v->history.size() && !(v->history[first].Ip < r.Ip)) {
+        ++first;
+    }
+    REQUIRE(first > 0);
+    REQUIRE(first < v->history.size());
+    const double fall = v->history[first - 1].Z_axis - v->history.front().Z_axis;
+    CHECK(std::abs(fall) > 0.02);
+    for (std::size_t k = first + 1; k < v->history.size(); ++k) {
+        CHECK(v->history[k].Ip < v->history[k - 1].Ip);
+        CHECK(v->history[k].t - v->history[k - 1].t == doctest::Approx(quench_dt).epsilon(1e-6));
+    }
+
+    MESSAGE("lost at t = " << v->history[first].t - quench_dt << " s after falling " << fall
+                           << " m; peak vessel current " << v->peak_vessel / r.Ip << " Ip");
+    CHECK(v->peak_vessel > 0.2 * r.Ip);
+    CHECK(v->history.back().I_vessel > 0.0); // the sign of Ip
+
+    d.reset();
+    const auto back = wait_for(d, DischargeStatus::Paused, DischargeStatus::Paused, 5, 20);
+    CHECK(back->status == DischargeStatus::Paused);
+    CHECK(back->t == 0.0);
+    CHECK(back->history.empty());
+    CHECK(back->peak_vessel == 0.0);
 }
 
 TEST_CASE("the vertical target follows the planned axis height") {
