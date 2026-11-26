@@ -26,6 +26,7 @@ add_library(shafranov_core STATIC
   src/core/machine.cpp
   src/core/poisson.cpp
   src/core/profiles.cpp
+  src/core/quench.cpp
   src/core/topology.cpp
   src/sim/discharge.cpp
   src/sim/worker.cpp)
