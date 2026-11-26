@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <cstddef>
 #include <memory>
 #include <stdexcept>
@@ -177,6 +178,11 @@ void Discharge::loop() {
     std::vector<Sample> history;
     double z_prev = 0.0;
     bool over = false; // finished or lost: nothing more to step until a reset
+    double peak_vessel = 0.0;
+    // After the plasma is lost the quench plays on in place of the simulation.
+    std::unique_ptr<CurrentQuench> quench;
+    double t_loss = 0.0, r_loss = 0.0, z_loss = 0.0;
+    std::string loss_message;
 
     const auto rebuild = [&] {
         Currents start;
@@ -190,15 +196,19 @@ void Discharge::loop() {
         history.clear();
         z_prev = plan_.start.topology.axis.Z;
         over = false;
+        peak_vessel = 0.0;
+        quench.reset();
     };
-    const auto publish = [&](DischargeStatus status, const std::string& message) {
+    const auto publish = [&](DischargeStatus status, const std::string& message, double t,
+                             const Equilibrium& eq, const Currents& currents) {
         auto v = std::make_shared<DischargeView>();
         v->status = status;
-        v->t = sim->time();
-        v->eq = sim->equilibrium();
-        v->currents = sim->currents();
+        v->t = t;
+        v->eq = eq;
+        v->currents = currents;
         v->history = history;
         v->message = message;
+        v->peak_vessel = peak_vessel;
         const std::lock_guard<std::mutex> lock(mutex_);
         view_ = std::move(v);
     };
@@ -222,7 +232,8 @@ void Discharge::loop() {
             if (reset_) {
                 lock.unlock();
                 rebuild();
-                publish(DischargeStatus::Paused, "");
+                publish(DischargeStatus::Paused, "", sim->time(), sim->equilibrium(),
+                        sim->currents());
                 lock.lock();
                 reset_ = false;
                 running_ = false;
@@ -235,6 +246,32 @@ void Discharge::loop() {
             vertical = vertical_;
             kick = kick_;
             kick_ = 0.0;
+        }
+
+        if (quench) {
+            // There is no axis to hold, so only the coil currents are controlled.
+            controller->vertical_on = false;
+            const double tq = t_loss + quench->time();
+            std::vector<double> V =
+                controller->voltages(quench->currents(), reference_currents(plan_, tq), z_loss,
+                                     z_loss, quench_dt);
+            quench->step(V);
+            const double I_vessel = vessel_current(quench->currents());
+            peak_vessel = std::max(peak_vessel, std::abs(I_vessel));
+            const double t_now = t_loss + quench->time();
+            history.push_back({t_now, r_loss, z_loss, quench->ip(),
+                               quench->currents().circuits[g_index], V[g_index], false,
+                               I_vessel});
+            const Equilibrium eq = quench->equilibrium();
+            if (quench->over()) {
+                over = true;
+                publish(DischargeStatus::Lost, loss_message, t_now, eq, quench->currents());
+                const std::lock_guard<std::mutex> lock(mutex_);
+                running_ = false;
+            } else {
+                publish(DischargeStatus::Quenching, loss_message, t_now, eq, quench->currents());
+            }
+            continue;
         }
 
         const double t = sim->time();
@@ -251,24 +288,35 @@ void Discharge::loop() {
         try {
             sim->step(V);
         } catch (const PlasmaLost& e) {
-            over = true;
-            publish(DischargeStatus::Lost, e.what());
-            const std::lock_guard<std::mutex> lock(mutex_);
-            running_ = false;
+            // The simulation still holds the last good state.
+            const Equilibrium& last = sim->equilibrium();
+            t_loss = sim->time();
+            r_loss = last.topology.axis.R;
+            z_loss = last.topology.axis.Z;
+            loss_message = e.what();
+            quench = std::make_unique<CurrentQuench>(
+                mg_, model_, last, sim->currents(),
+                quench_time_per_area * plasma_area(mg_, last.jphi), quench_dt);
+            publish(DischargeStatus::Quenching, loss_message, t_loss, quench->equilibrium(),
+                    quench->currents());
             continue;
         }
 
         z_prev = z;
         const CriticalPoint& axis = sim->equilibrium().topology.axis;
+        const double I_vessel = vessel_current(sim->currents());
+        peak_vessel = std::max(peak_vessel, std::abs(I_vessel));
         history.push_back({sim->time(), axis.R, axis.Z, ip, sim->currents().circuits[g_index],
-                           V[g_index], vertical});
+                           V[g_index], vertical, I_vessel});
         if (sim->time() >= end_time_) {
             over = true;
-            publish(DischargeStatus::Finished, "");
+            publish(DischargeStatus::Finished, "", sim->time(), sim->equilibrium(),
+                    sim->currents());
             const std::lock_guard<std::mutex> lock(mutex_);
             running_ = false;
         } else {
-            publish(DischargeStatus::Running, "");
+            publish(DischargeStatus::Running, "", sim->time(), sim->equilibrium(),
+                    sim->currents());
         }
     }
 }

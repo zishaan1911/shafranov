@@ -2,6 +2,7 @@
 
 #include "core/control.h"
 #include "core/dynamics.h"
+#include "core/quench.h"
 #include "sim/worker.h"
 
 #include <atomic>
@@ -45,9 +46,14 @@ double reference_z(const Plan& plan, double t);
 struct Sample {
     double t, R_axis, Z_axis, Ip, I_G, V_G;
     bool vertical_on;
+    double I_vessel; // net toroidal vessel current (A)
 };
 
-enum class DischargeStatus { Paused, Running, Finished, Lost };
+// Running until the plasma is lost, then Quenching: the current quench (CurrentQuench, lasting
+// quench_time_per_area times the plasma's area), stepped at quench_dt; Lost once Ip reaches zero.
+enum class DischargeStatus { Paused, Running, Quenching, Finished, Lost };
+
+constexpr double quench_dt = 1e-5; // s: a TCV quench lasts ~0.3 ms
 
 struct DischargeView {
     DischargeStatus status = DischargeStatus::Paused;
@@ -56,10 +62,12 @@ struct DischargeView {
     Currents currents;
     std::vector<Sample> history;
     std::string message; // why the plasma was lost, if it was
+    double peak_vessel = 0.0; // largest |net vessel current| so far (A)
 };
 
 // Runs the discharge on a background thread with a Controller, one Simulation step (dt = 1e-4 s)
-// at a time, so the window can watch it. The plan is computed in the constructor.
+// at a time, so the window can watch it; if the plasma is lost, its current quench follows. The
+// plan is computed in the constructor.
 class Discharge {
 public:
     Discharge(const MachineGrid& mg, const CircuitModel& model, std::vector<Waypoint> waypoints,
