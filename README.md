@@ -8,7 +8,8 @@ currents in time, so the vertical instability comes out of the equations rather 
 
 **Status:** free-boundary equilibria and the inverse shape solve agree with FreeGS; coil, vessel and plasma
 currents evolve in time, the vertical instability emerges from the circuit equations, and feedback control
-(vertical PD on the G coil, coil current control on E, F and OH) runs a scripted discharge.
+(vertical PD on the G coil, coil current control on E, F and OH) runs a scripted discharge. A lost plasma
+ends in a current quench that drives its current into the vessel.
 
 ![The live window: a lower single-null TCV plasma, its separatrix and X-point, and the E and F coil currents the
 inverse solve chose](docs/window.png)
@@ -34,7 +35,10 @@ control. Turn vertical control off and the plasma falls away exponentially:
 exponentially](docs/discharge.png)
 
 Each 0.1 ms step takes ~0.2 s, so discharges play in slow motion. The solver follows a vertical displacement
-event until the plasma has moved about 5 cm; the final phase, when it reaches the wall, is not modelled yet.
+event until the plasma has moved about 4 cm. Then a current quench takes over: the plasma current falls to zero
+in 1.7 ms per m² of plasma cross-section, the fastest quench in the ITPA disruption database (~0.34 ms for
+TCV). The vessel takes up the current it loses, and the window colours each vessel filament by its current. The
+quenching current stays where the plasma was lost, and the thermal quench before it is not modelled.
 
 ## Validation
 
@@ -48,6 +52,7 @@ Every claim the simulator makes is backed by a test:
 | Coil self-inductances against Marchioni (EPFL thesis, 2024) | passing: OH1 6.92 / 6.9 mH, F 7.44 / 7.4 mH, E 1.74 / 1.7 mH |
 | Vessel current decay times against Hofmann et al. (1996) | passing: 13.4 / 14.0 ms (even), 8.1 / 8.6 ms (odd) |
 | Vertical instability: grows, faster with elongation | passing: 445, 843, 1857 1/s at kappa 1.3, 1.4, 1.5 |
+| Current quench: flux conserved each step; a fast quench drives the plasma current into the vessel | passing: 95% of Ip in a 0.34 ms quench, 10% in a 30 ms one |
 | Vertical growth rate of a specific TCV shot | not yet: needs that shot's reconstructed shape; TCV's measured rates are a few hundred to ~1500 1/s, the same range |
 
 ## Machine data
