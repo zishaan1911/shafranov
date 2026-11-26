@@ -44,7 +44,9 @@ void add_segments(std::vector<double>& xs, std::vector<double>& ys, const std::v
     }
 }
 
-void rebuild_caches(PlotCache& st, const Equilibrium& eq, bool ok, const MachineGrid& mg) {
+// `with_separatrix` is false during a current quench: the current channel has no separatrix.
+void rebuild_caches(PlotCache& st, const Equilibrium& eq, bool ok, const MachineGrid& mg,
+                    bool with_separatrix = true) {
     st.heat.clear();
     st.flux_x.clear();
     st.flux_y.clear();
@@ -79,11 +81,14 @@ void rebuild_caches(PlotCache& st, const Equilibrium& eq, bool ok, const Machine
     for (const double level : {1.05, 1.1, 1.2, 1.4}) {
         add_segments(st.flux_x, st.flux_y, contour(g, pn, level));
     }
-    add_segments(st.sep_x, st.sep_y, contour(g, pn, 1.0));
+    if (with_separatrix) {
+        add_segments(st.sep_x, st.sep_y, contour(g, pn, 1.0));
+    }
 }
 
-ImU32 coil_color(double current_kA) {
-    const double t = std::clamp(current_kA / supply_limit_kA, -1.0, 1.0);
+// Red for positive, blue for negative, grey at zero; full colour at +-limit_kA.
+ImU32 current_color(double current_kA, double limit_kA) {
+    const double t = std::clamp(current_kA / limit_kA, -1.0, 1.0);
     const double grey = 110.0;
     const double m = std::abs(t);
     const double r = grey + m * ((t > 0 ? 220.0 : 40.0) - grey);
@@ -91,6 +96,8 @@ ImU32 coil_color(double current_kA) {
     const double b = grey + m * ((t > 0 ? 40.0 : 220.0) - grey);
     return IM_COL32(static_cast<int>(r), static_cast<int>(gr), static_cast<int>(b), 255);
 }
+
+ImU32 coil_color(double current_kA) { return current_color(current_kA, supply_limit_kA); }
 
 void draw_controls(ViewState& st, Worker& worker, const MachineGrid& mg,
                    const std::shared_ptr<const Snapshot>& snap) {
@@ -242,7 +249,7 @@ void draw_controls(ViewState& st, Worker& worker, const MachineGrid& mg,
 // The cross-section. `targets` (shape-target circles) and `error` are optional.
 void draw_section(const PlotCache& st, const Equilibrium& eq, const Currents& currents,
                   const ShapeTargets* targets, const std::string& error, const MachineGrid& mg,
-                  const Machine& machine) {
+                  const Machine& machine, bool quenched = false) {
     const Grid& g = mg.grid;
     if (!ImPlot::BeginPlot("##section", ImVec2(-1, -1),
                            flags(ImPlotFlags_Equal, ImPlotFlags_NoLegend))) {
@@ -292,7 +299,7 @@ void draw_section(const PlotCache& st, const Equilibrium& eq, const Currents& cu
         ImPlot::PlotLine("##limiter", lx.data(), ly.data(), static_cast<int>(lx.size()), spec);
     }
 
-    if (have_field) {
+    if (have_field && !quenched) {
         const Topology& t = eq.topology;
         const int no_legend = ImPlotItemFlags_NoLegend;
         const double ax = t.axis.R, az = t.axis.Z;
@@ -348,10 +355,14 @@ void draw_section(const PlotCache& st, const Equilibrium& eq, const Currents& cu
     // Vessel, coils and the error message go straight on the plot's draw list.
     ImDrawList* dl = ImPlot::GetPlotDrawList();
     ImPlot::PushPlotClipRect();
-    for (const Filament& f : machine.vessel) {
+    const bool have_vessel = currents.vessel.size() == machine.vessel.size();
+    for (std::size_t k = 0; k < machine.vessel.size(); ++k) {
+        const Filament& f = machine.vessel[k];
         const ImVec2 lo = ImPlot::PlotToPixels(f.R - 0.5 * f.dR, f.Z + 0.5 * f.dZ);
         const ImVec2 hi = ImPlot::PlotToPixels(f.R + 0.5 * f.dR, f.Z - 0.5 * f.dZ);
-        dl->AddRectFilled(lo, hi, IM_COL32(150, 150, 150, 255));
+        const ImU32 col = have_vessel ? current_color(currents.vessel[k] * 1e-3, 2.0)
+                                      : IM_COL32(150, 150, 150, 255);
+        dl->AddRectFilled(lo, hi, col);
     }
     const bool have_currents = currents.circuits.size() == mg.circuits.size();
     for (const Coil& c : machine.coils) {
@@ -415,7 +426,8 @@ void trace(const char* id, const char* ylabel, const std::vector<Sample>& h,
 }
 
 void draw_discharge_controls(ViewState& st, Discharge& discharge, const DischargeView& v) {
-    const bool running = v.status == DischargeStatus::Running;
+    const bool running =
+        v.status == DischargeStatus::Running || v.status == DischargeStatus::Quenching;
     const bool over = v.status == DischargeStatus::Finished || v.status == DischargeStatus::Lost;
     ImGui::BeginDisabled(over);
     if (ImGui::Button(running ? "Pause" : "Run")) {
@@ -437,7 +449,7 @@ void draw_discharge_controls(ViewState& st, Discharge& discharge, const Discharg
         discharge.kick();
     }
     ImGui::TextWrapped("Turn vertical control off and kick: the elongated plasma drifts into the "
-                       "wall within milliseconds.");
+                       "wall within milliseconds, then its current quenches into the vessel.");
 
     ImGui::SeparatorText("Status");
     switch (v.status) {
@@ -447,11 +459,16 @@ void draw_discharge_controls(ViewState& st, Discharge& discharge, const Discharg
     case DischargeStatus::Running:
         ImGui::TextUnformatted("Running");
         break;
+    case DischargeStatus::Quenching:
+        ImGui::TextColored(ImVec4(1.0f, 0.6f, 0.1f, 1.0f), "Current quench: %s",
+                           v.message.c_str());
+        break;
     case DischargeStatus::Finished:
         ImGui::TextUnformatted("Finished");
         break;
     case DischargeStatus::Lost:
-        ImGui::TextColored(ImVec4(1.0f, 0.3f, 0.3f, 1.0f), "Plasma lost: %s", v.message.c_str());
+        ImGui::TextColored(ImVec4(1.0f, 0.3f, 0.3f, 1.0f), "Plasma lost, current quenched: %s",
+                           v.message.c_str());
         break;
     }
     ImGui::Text("t: %.1f ms", v.t * 1e3);
@@ -460,6 +477,7 @@ void draw_discharge_controls(ViewState& st, Discharge& discharge, const Discharg
         ImGui::Text("axis: R = %.1f mm, Z = %.1f mm", s.R_axis * 1e3, s.Z_axis * 1e3);
         ImGui::Text("Ip: %.1f kA", s.Ip * 1e-3);
         ImGui::Text("G: %.1f A, %.1f V", s.I_G, s.V_G);
+        ImGui::Text("Vessel: %.1f kA (peak %.1f kA)", s.I_vessel * 1e-3, v.peak_vessel * 1e-3);
     }
 
     ImGui::SeparatorText("Traces");
@@ -471,6 +489,12 @@ void draw_discharge_controls(ViewState& st, Discharge& discharge, const Discharg
     trace("##g_current", "G current (A)", v.history, &Sample::I_G, 1.0, st);
     ImPlot::SetNextAxisLinks(ImAxis_X1, &st.t_lo, &st.t_hi);
     trace("##g_voltage", "G voltage (V)", v.history, &Sample::V_G, 1.0, st);
+    ImPlot::SetNextAxisLinks(ImAxis_X1, &st.t_lo, &st.t_hi);
+    trace("##vessel", "Vessel (kA)", v.history, &Sample::I_vessel, 1e-3, st);
+}
+
+bool is_quenched(const DischargeView& v) {
+    return v.status == DischargeStatus::Quenching || v.status == DischargeStatus::Lost;
 }
 
 } // namespace
@@ -484,7 +508,7 @@ void draw(ViewState& state, Worker& worker, Discharge& discharge, const MachineG
     }
     const std::shared_ptr<const DischargeView> view = discharge.view();
     if (state.discharge_mode && view && view != state.seen_view) {
-        rebuild_caches(state.dis_cache, view->eq, true, mg);
+        rebuild_caches(state.dis_cache, view->eq, true, mg, !is_quenched(*view));
         state.seen_view = view;
     }
 
@@ -507,7 +531,7 @@ void draw(ViewState& state, Worker& worker, Discharge& discharge, const MachineG
     if (state.discharge_mode) {
         if (view) {
             draw_section(state.dis_cache, view->eq, view->currents, nullptr, std::string(), mg,
-                         machine);
+                         machine, is_quenched(*view));
         }
     } else if (snap) {
         const ShapeTargets targets = targets_for(snap->request);
